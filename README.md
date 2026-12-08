@@ -1,7 +1,7 @@
 # agy_crew
 
-> **用 Gemini Pro（Neon）带 Codex + Claude 打配合的多模型研发协作小队**  
-> *A lightweight, portable multi-agent workflow kit: Gemini Pro (Orchestrator) + Codex (`gpt-6.2-sol` / `gpt-6.2-astra`) + Antigravity Swarm (`Opus 5.5` / `Sonnet 5.5`).*
+> **无需 Claude 订阅，纯 Gemini Pro（Neon 主控）+ GPT/Codex 订阅的多模型研发协作小队**  
+> *A lightweight, portable multi-agent workflow kit powered by Gemini Pro (Orchestrator) + Codex / GPT (`gpt-6.2-sol` & `gpt-6.2-astra`) — no standalone Claude subscription required.*
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![CI](https://img.shields.io/github/actions/workflow/status/NearCai/agy_crew/ci.yml?label=CI)](.github/workflows/ci.yml)
@@ -9,18 +9,16 @@
 
 ---
 
-## 背景与致谢
+## 背景
 
-本项目的核心协同理念与工程纪律深受**数字生命卡兹克**分享的多模型协同文章及 `CLAUDE.md` 实战经验启发，原文见：[卡兹克公众号原文](https://mp.weixin.qq.com/s/gwj0xLNHPfToQnQJN7IkMA)，在此向卡兹克的无私分享表示感谢！
+在日常科研实验、论文写作与开源项目维护中，许多开发者**没有独立的 Claude Code 账号/订阅**，手头的主力工具就是 **Gemini Pro 订阅（Antigravity 中的 Gemini 4 Neon）+ GPT / Codex 订阅**。
 
-原方案以高配 Claude Code 居中调度、Codex `gpt-6.2-astra` 承担主要编码；而在实际科研与开源维护中，许多开发者（包括我自己）**暂无独立的 Claude Code 账号**，手头主力是 **Gemini Pro 订阅（Antigravity 中的 Gemini 4 Neon）+ GPT / Codex 订阅额度**，仅在 Antigravity 内置通道里有少量珍贵的 Claude 额度。
-
-因此，**`agy_crew`** 在吸收原文精髓的基础上，针对这一真实额度结构做了专门重构与护栏加固：
+**`agy_crew`** 就是专为 **Gemini + Codex** 这一组合打磨的工程化协同框架（**全程无需 Claude 订阅即可完整闭环**）：
 
 - **Gemini 4 Neon 站中间当 Orchestrator**：充分发挥 Gemini Pro 的大上下文与原生多模态优势，负责拆解需求、读论文、看实验图、核对 LaTeX 表格、定接口契约与验收交付。
 - **Codex `gpt-6.2-sol (high)` 扛主力编码与常规审查**：把最耗 Token 的成块写代码与合并前常规代码审查交给 GPT 订阅中性价比最高的 `gpt-6.2-sol`，大幅降低主力订阅消耗。
 - **Codex `gpt-6.2-astra (high)` 负责只读盲出与硬核攻坚**：大方案先用 `--plan`（`-s read-only`）独立盲出，不看 Neon 草稿防止锚定；遇到复杂算法/底层算子或高危文件跨模型深审时再升 Astra。
-- **Antigravity 内置 Claude (`swarm` 锁模) 只打高杠杆仗**：`Sonnet 5.5` 负责前端 Demo 视觉与英文学术精修（由 Neon 精简交互文案并验收）；`Opus 5.5` 仅在顶级研究/架构瓶颈或论文 Reviewer #2 终审时按需拉起。
+- **可选扩展（Antigravity 内置 `swarm`）**：如果你使用的 Antigravity 环境本身附带少量 `Opus 5.5` / `Sonnet 5.5` 额度，也可按需用于前端 Demo 视觉或论文终审；**没有也完全不影响核心 Gemini + Codex 闭环**。
 
 ---
 
@@ -42,13 +40,13 @@ flowchart TD
     N -->|"实证通过 + 纠错转守卫"| U
 ```
 
-| 角色 | 运行模型 & 通道 | 额度定位 | 核心职责 |
+| 角色 | 运行模型 & 通道 | 订阅要求 | 核心职责 |
 | :--- | :--- | :--- | :--- |
-| **总控 Orchestrator** | **Gemini 4 Neon (High)** | Gemini Pro 主力 | 需求拆解、读论文/看图/核数、定接口与验收标准、调度下属模型、亲自读 Diff 跑测试 |
-| **主力编码 & 一审门禁** | **Codex `gpt-6.2-sol (high)`** | GPT 订阅主力 | 成块模块开发（PyTorch/数据处理/脚本/后端）与合并前常规代码审查 |
-| **盲出方案 & 硬核攻坚** | **Codex `gpt-6.2-astra (high)`** | GPT 订阅高阶 | `--plan` 只读盲出方案、`-p hard` 复杂算法攻坚、`-p review-deep` 高危文件跨模型深审 |
-| **前端视觉 & 英文精修** | **Claude Sonnet 5.5 High** | AGY 内置额度 | 前端 Demo 视觉与组件（Neon 负责去“机器味”文案精简）、LaTeX 英文润色 |
-| **顶级难点 & Reviewer #2** | **Claude Opus 5.5 High** | AGY 稀缺额度 | 疑难 Bug 会诊、重大架构瓶颈盲出、顶会投稿/Rebuttal 严苛挑刺 |
+| **总控 Orchestrator** | **Gemini 4 Neon (High)** | Gemini Pro（必选） | 需求拆解、读论文/看图/核数、定接口与验收标准、调度 Codex、亲自读 Diff 跑测试 |
+| **主力编码 & 一审门禁** | **Codex `gpt-6.2-sol (high)`** | GPT / Codex（必选） | 成块模块开发（PyTorch/数据处理/脚本/后端）与合并前常规代码审查 |
+| **盲出方案 & 硬核攻坚** | **Codex `gpt-6.2-astra (high)`** | GPT / Codex（必选） | `--plan` 只读盲出方案、`-p hard` 复杂算法攻坚、`-p review-deep` 高危文件跨模型深审 |
+| **前端视觉 & 英文精修** | **Claude Sonnet 5.5 High** | 可选（AGY 内置额度） | 前端 Demo 视觉与组件（Neon 负责去“机器味”文案精简）、LaTeX 英文润色 |
+| **顶级难点 & Reviewer #2** | **Claude Opus 5.5 High** | 可选（AGY 内置额度） | 疑难 Bug 会诊、重大架构瓶颈盲出、顶会投稿/Rebuttal 严苛挑刺 |
 
 **四道护栏（弥补主控粗心短板）**：
 1. **强制审查门禁**：非琐碎改动合并或大实验开跑前必过 `codex-worker --review`；涉及数据划分防泄露、核心 loss/指标、批量删除或权限/发布时升 `-p review-deep`（Astra 跨模型审）。
@@ -159,6 +157,10 @@ cp ~/.agents/rules/PROJECT_AGENTS.template.md ./AGENTS.md
 
 - 本仓库仅包含规则、模板与调度脚本，**不包含任何 API Key、自定义端点域名或个人服务器路径**。
 - `codex-worker` 在执行编码、规划与审查时默认开启 `approval_policy="never"` 与 **`sandbox_workspace_write.network_access=false`**（禁止 Codex 子进程自行联网或修改工作区外文件），联网装包与 `git push` 严格留给主控在用户确认后执行。
+
+## 致谢
+
+本项目的核心协同理念与工程纪律深受**数字生命卡兹克**分享的多模型协同文章及 `CLAUDE.md` 实战经验启发，原文见：[卡兹克公众号原文](https://mp.weixin.qq.com/s/gwj0xLNHPfToQnQJN7IkMA)，在此向卡兹克的无私分享表示感谢！
 
 ## License
 
