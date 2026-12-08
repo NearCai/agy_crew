@@ -1,0 +1,23 @@
+# OS / Editor
+.DS_Store
+Thumbs.db
+*.swp
+*~
+
+# Backups & runtime logs
+*.bak
+*.log
+*.jsonl
+*.last.md
+
+# Secrets & local configs (NEVER commit real API keys)
+config.toml
+.codex/config.toml
+.env
+.env.*
+*secret*
+*token*
+
+# Python
+__pycache__/
+*.py[cod]

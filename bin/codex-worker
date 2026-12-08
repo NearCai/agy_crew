@@ -1,0 +1,291 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# 用法:
+#   codex-worker [-p code|hard] [-m model] [-e effort] [-w] <workdir> "<task>"
+#   codex-worker --plan [-m model] [-e effort] <workdir> "<raw prompt & context>"
+#   codex-worker --resume <session_id> [-p code|hard] [-m model] [-e effort] "<followup>"
+#   codex-worker --review [-p review|review-deep] [-m model] [-e effort] [--uncommitted | --base <branch> | --commit <sha>] <workdir> ["<extra focus>"]
+#
+# 内置档位:
+#   code        (exec默认)   gpt-6.2-sol   / high — 日常主力编码（性价比最优）
+#   hard                     gpt-6.2-astra / high — 硬核算法、大重构或 sol 受阻升级
+#   plan        (plan默认)   gpt-6.2-astra / high — 只读独立出方案（-s read-only）
+#   review      (review默认) gpt-6.2-sol   / high — 常规强制审查门禁
+#   review-deep              gpt-6.2-astra / high — 高危核心文件跨模型深审
+
+USER_ROOT="${CODEX_WORKER_HOME:-$HOME}"
+
+usage() {
+  sed -n '4,15p' "$0"
+}
+
+resolve_codex_bin() {
+  if [[ -n "${CODEX_BIN:-}" && -x "${CODEX_BIN}" ]]; then
+    echo "${CODEX_BIN}"
+    return 0
+  fi
+  if command -v codex >/dev/null 2>&1; then
+    command -v codex
+    return 0
+  fi
+  if command -v python3 >/dev/null 2>&1; then
+    local found=""
+    found="$(python3 - "$USER_ROOT" <<'PY'
+import os, pathlib, platform, re, sys
+
+home = pathlib.Path(sys.argv[1])
+sys_name = platform.system().lower()
+mach = platform.machine().lower()
+plat_map = {
+    ("linux", "x86_64"): "linux-x86_64",
+    ("linux", "amd64"): "linux-x86_64",
+    ("linux", "aarch64"): "linux-aarch64",
+    ("linux", "arm64"): "linux-aarch64",
+    ("darwin", "arm64"): "darwin-arm64",
+    ("darwin", "x86_64"): "darwin-x64",
+}
+target_plat = plat_map.get((sys_name, mach), "")
+
+roots = [
+    home / ".vscode-server" / "extensions",
+    home / ".vscode" / "extensions",
+    home / ".antigravity-server" / "extensions",
+    home / ".cursor-server" / "extensions",
+    home / ".cursor" / "extensions",
+]
+
+def ver_key(path: pathlib.Path):
+    parts = re.findall(r"\d+|[a-zA-Z]+", str(path))
+    return [(0, int(p)) if p.isdigit() else (1, p) for p in parts]
+
+candidates = []
+for root in roots:
+    if not root.is_dir():
+        continue
+    patterns = (
+        [f"openai.chatgpt-*/bin/{target_plat}/codex", "openai.chatgpt-*/bin/*/codex"]
+        if target_plat
+        else ["openai.chatgpt-*/bin/*/codex"]
+    )
+    for pat in patterns:
+        for p in root.glob(pat):
+            if p.is_file() and os.access(p, os.X_OK):
+                is_exact = 1 if (target_plat and p.parent.name == target_plat) else 0
+                candidates.append((is_exact, ver_key(p), str(p)))
+
+if candidates:
+    candidates.sort(key=lambda x: (x[0], x[1]))
+    print(candidates[-1][2])
+PY
+)"
+    if [[ -n "$found" && -x "$found" ]]; then
+      echo "$found"
+      return 0
+    fi
+  fi
+  echo "ERROR: codex binary not found (set CODEX_BIN, install codex in PATH, or install VS Code ChatGPT/Codex extension under ${USER_ROOT})" >&2
+  exit 127
+}
+
+MODE="exec"
+PROFILE=""
+MODEL=""
+EFFORT=""
+PROFILE_SET=0
+MODEL_SET=0
+EFFORT_SET=0
+USE_WORKTREE=0
+SESSION_ID=""
+REVIEW_FLAG="--uncommitted"
+REVIEW_REF=""
+POSITIONAL=()
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --plan)        MODE="plan"; shift ;;
+    --resume)      MODE="resume"; [[ $# -ge 2 ]] || { echo "Missing session_id for --resume" >&2; exit 2; }; SESSION_ID="$2"; shift 2 ;;
+    --review)      MODE="review"; shift ;;
+    --uncommitted) REVIEW_FLAG="--uncommitted"; REVIEW_REF=""; shift ;;
+    --base)        REVIEW_FLAG="--base"; [[ $# -ge 2 ]] || { echo "Missing branch for --base" >&2; exit 2; }; REVIEW_REF="$2"; shift 2 ;;
+    --commit)      REVIEW_FLAG="--commit"; [[ $# -ge 2 ]] || { echo "Missing sha for --commit" >&2; exit 2; }; REVIEW_REF="$2"; shift 2 ;;
+    -p|--profile)  [[ $# -ge 2 ]] || { echo "Missing value for -p" >&2; exit 2; }; PROFILE="$2"; PROFILE_SET=1; shift 2 ;;
+    -m|--model)    [[ $# -ge 2 ]] || { echo "Missing value for -m" >&2; exit 2; }; MODEL="$2"; MODEL_SET=1; shift 2 ;;
+    -e|--effort)   [[ $# -ge 2 ]] || { echo "Missing value for -e" >&2; exit 2; }; EFFORT="$2"; EFFORT_SET=1; shift 2 ;;
+    -w|--worktree) USE_WORKTREE=1; shift ;;
+    -h|--help)     usage; exit 0 ;;
+    --)            shift; while [[ $# -gt 0 ]]; do POSITIONAL+=("$1"); shift; done ;;
+    -*)            echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
+    *)             POSITIONAL+=("$1"); shift ;;
+  esac
+done
+
+# 解析档位与模型/推理深度
+if [[ "$MODE" != "resume" && -z "$PROFILE" ]]; then
+  case "$MODE" in
+    exec)   PROFILE="code" ;;
+    plan)   PROFILE="plan" ;;
+    review) PROFILE="review" ;;
+  esac
+fi
+
+if [[ -n "$PROFILE" ]]; then
+  case "$PROFILE" in
+    code)        [[ "$MODEL_SET" -eq 0 ]] && MODEL="gpt-6.2-sol";   [[ "$EFFORT_SET" -eq 0 ]] && EFFORT="high" ;;
+    hard)        [[ "$MODEL_SET" -eq 0 ]] && MODEL="gpt-6.2-astra"; [[ "$EFFORT_SET" -eq 0 ]] && EFFORT="high" ;;
+    plan)        [[ "$MODEL_SET" -eq 0 ]] && MODEL="gpt-6.2-astra"; [[ "$EFFORT_SET" -eq 0 ]] && EFFORT="high" ;;
+    review)      [[ "$MODEL_SET" -eq 0 ]] && MODEL="gpt-6.2-sol";   [[ "$EFFORT_SET" -eq 0 ]] && EFFORT="high" ;;
+    review-deep) [[ "$MODEL_SET" -eq 0 ]] && MODEL="gpt-6.2-astra"; [[ "$EFFORT_SET" -eq 0 ]] && EFFORT="high" ;;
+    *) echo "Unknown profile: $PROFILE" >&2; exit 2 ;;
+  esac
+fi
+
+CODEX_BIN="$(resolve_codex_bin)"
+LOG_DIR="${USER_ROOT}/.local/state/codex-worker"
+mkdir -p "$LOG_DIR"
+RUN_ID="$(date +%Y%m%d-%H%M%S)-$$"
+EVENTS_FILE="${LOG_DIR}/${RUN_ID}.jsonl"
+LAST_MSG_FILE="${LOG_DIR}/${RUN_ID}.last.md"
+
+COMMON_ARGS=(
+  -c 'approval_policy="never"'
+  -c 'sandbox_workspace_write.network_access=false'
+  --json
+  -o "$LAST_MSG_FILE"
+)
+
+if [[ "$MODE" != "resume" || "$PROFILE_SET" -eq 1 || "$MODEL_SET" -eq 1 ]]; then
+  [[ -n "$MODEL" ]] && COMMON_ARGS+=(-m "$MODEL")
+fi
+if [[ "$MODE" != "resume" || "$PROFILE_SET" -eq 1 || "$EFFORT_SET" -eq 1 ]]; then
+  [[ -n "$EFFORT" ]] && COMMON_ARGS+=(-c "model_reasoning_effort=\"$EFFORT\"")
+fi
+
+IFS= read -r -d '' PLAN_RUBRIC <<'EOF' || true
+[READ-ONLY PLANNING MODE]
+You are running in read-only planning mode. Read primary files directly to ground every claim. Do NOT create, modify, or delete any files.
+Deliver:
+1. Recommended architecture/approach and why (concise, concrete).
+2. Key trade-offs, failure modes, and files/interfaces impacted.
+3. Explicit `[推测]` tags in front of any unverified assumption or uninspected detail.
+EOF
+
+IFS= read -r -d '' REVIEW_RUBRIC <<'EOF' || true
+Review strictly with TWO severity tiers:
+1. [BLOCKER] — Must block merge/run. ONLY for issues with BOTH a concrete trigger path AND serious impact: wrong math/metrics/gradients, temporal or spatial data leakage, silent NaN/shape bug, data/checkpoint loss, security/key/permission leak, broken CI/build, or stale paper/config sync producing wrong numbers. For every BLOCKER, give: file:line, trigger path, impact, and minimal fix.
+2. [SUGGESTION] — Non-blocking notes only (style, micro-optimizations, hypothetical multi-condition edge cases). Never inflate suggestions into blockers.
+End with a single line: VERDICT: PASS (if 0 blockers) or VERDICT: BLOCK (N blockers).
+EOF
+
+EXIT_CODE=0
+case "$MODE" in
+  exec)
+    [[ ${#POSITIONAL[@]} -ge 2 ]] || { echo "ERROR: exec requires <workdir> and <task>" >&2; usage >&2; exit 2; }
+    WORKDIR="${POSITIONAL[0]}"
+    PROMPT="${POSITIONAL[1]}"
+    [[ -d "$WORKDIR" ]] || { echo "ERROR: workdir not found: $WORKDIR" >&2; exit 2; }
+    EXTRA=()
+    [[ "$USE_WORKTREE" -eq 1 ]] && EXTRA+=(--worktree)
+    git -C "$WORKDIR" rev-parse --is-inside-work-tree >/dev/null 2>&1 || EXTRA+=(--skip-git-repo-check)
+
+    "$CODEX_BIN" exec \
+      -C "$WORKDIR" \
+      -s workspace-write \
+      ${COMMON_ARGS[@]+"${COMMON_ARGS[@]}"} \
+      ${EXTRA[@]+"${EXTRA[@]}"} \
+      "$PROMPT" >"$EVENTS_FILE" || EXIT_CODE=$?
+    ;;
+
+  plan)
+    [[ ${#POSITIONAL[@]} -ge 2 ]] || { echo "ERROR: --plan requires <workdir> and <prompt>" >&2; usage >&2; exit 2; }
+    WORKDIR="${POSITIONAL[0]}"
+    PROMPT="${POSITIONAL[1]}"
+    [[ -d "$WORKDIR" ]] || { echo "ERROR: workdir not found: $WORKDIR" >&2; exit 2; }
+    EXTRA=()
+    git -C "$WORKDIR" rev-parse --is-inside-work-tree >/dev/null 2>&1 || EXTRA+=(--skip-git-repo-check)
+    FINAL_PLAN_PROMPT="${PLAN_RUBRIC}"$'\n\nTask:\n'"${PROMPT}"
+
+    "$CODEX_BIN" exec \
+      -C "$WORKDIR" \
+      -s read-only \
+      ${COMMON_ARGS[@]+"${COMMON_ARGS[@]}"} \
+      ${EXTRA[@]+"${EXTRA[@]}"} \
+      "$FINAL_PLAN_PROMPT" >"$EVENTS_FILE" || EXIT_CODE=$?
+    ;;
+
+  resume)
+    [[ ${#POSITIONAL[@]} -ge 1 ]] || { echo "ERROR: --resume requires <followup prompt>" >&2; usage >&2; exit 2; }
+    PROMPT="${POSITIONAL[0]}"
+    "$CODEX_BIN" exec resume \
+      ${COMMON_ARGS[@]+"${COMMON_ARGS[@]}"} \
+      --skip-git-repo-check \
+      "$SESSION_ID" "$PROMPT" >"$EVENTS_FILE" || EXIT_CODE=$?
+    ;;
+
+  review)
+    [[ ${#POSITIONAL[@]} -ge 1 ]] || { echo "ERROR: --review requires <workdir>" >&2; usage >&2; exit 2; }
+    WORKDIR="${POSITIONAL[0]}"
+    [[ -d "$WORKDIR" ]] || { echo "ERROR: workdir not found: $WORKDIR" >&2; exit 2; }
+    EXTRA_FOCUS="${POSITIONAL[1]:-}"
+    case "$REVIEW_FLAG" in
+      --uncommitted)
+        REVIEW_SCOPE="Inspect all uncommitted changes in this repository (run git status --short, git diff, git diff --cached, and inspect any untracked files) and read surrounding code as needed. Do NOT modify any files."
+        ;;
+      --base)
+        REVIEW_SCOPE="Inspect all changes against base branch '${REVIEW_REF}' (run git diff '${REVIEW_REF}'...HEAD and git status --short) and read surrounding code as needed. Do NOT modify any files."
+        ;;
+      --commit)
+        REVIEW_SCOPE="Inspect commit '${REVIEW_REF}' (run git show '${REVIEW_REF}') and read surrounding code as needed. Do NOT modify any files."
+        ;;
+    esac
+    FINAL_REVIEW_PROMPT="${REVIEW_RUBRIC}"$'\n\nScope:\n'"${REVIEW_SCOPE}"
+    [[ -n "$EXTRA_FOCUS" ]] && FINAL_REVIEW_PROMPT="${FINAL_REVIEW_PROMPT}"$'\n\nExtra focus:\n'"${EXTRA_FOCUS}"
+    EXTRA=()
+    git -C "$WORKDIR" rev-parse --is-inside-work-tree >/dev/null 2>&1 || EXTRA+=(--skip-git-repo-check)
+
+    "$CODEX_BIN" exec \
+      -C "$WORKDIR" \
+      -s read-only \
+      ${COMMON_ARGS[@]+"${COMMON_ARGS[@]}"} \
+      ${EXTRA[@]+"${EXTRA[@]}"} \
+      "$FINAL_REVIEW_PROMPT" >"$EVENTS_FILE" || EXIT_CODE=$?
+    ;;
+esac
+
+python3 - "$EVENTS_FILE" "$LAST_MSG_FILE" "$EXIT_CODE" "$MODE" "${MODEL:-inherited}" "${EFFORT:-inherited}" <<'PY'
+import json, sys, pathlib
+
+events_path = pathlib.Path(sys.argv[1])
+msg_path = pathlib.Path(sys.argv[2])
+code = int(sys.argv[3])
+mode = sys.argv[4]
+model = sys.argv[5]
+effort = sys.argv[6]
+
+sid, usage = "unknown", {}
+for line in events_path.read_text(errors="ignore").splitlines():
+    try:
+        obj = json.loads(line)
+    except Exception:
+        continue
+    if obj.get("type") == "thread.started" and obj.get("thread_id"):
+        sid = obj["thread_id"]
+    elif obj.get("session_id"):
+        sid = obj["session_id"]
+    if obj.get("usage"):
+        usage = obj["usage"]
+
+print("=== CODEX-WORKER SUMMARY ===")
+print(f"MODE:       {mode}")
+print(f"MODEL:      {model} ({effort})")
+print(f"EXIT_CODE:  {code}")
+print(f"SESSION_ID: {sid}")
+print(f"LOG_JSONL:  {events_path}")
+if usage:
+    print(f"USAGE:      {usage}")
+print("--- LAST MESSAGE ---")
+if msg_path.exists():
+    print(msg_path.read_text(errors="ignore").strip())
+PY
+
+exit "$EXIT_CODE"

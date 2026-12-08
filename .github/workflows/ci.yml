@@ -1,0 +1,56 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Check shell syntax
+        run: |
+          bash -n bin/codex-worker
+          bash -n install.sh
+
+      - name: Hygiene audit (no secrets or hardcoded user paths)
+        run: |
+          python3 - <<'PY'
+          import pathlib, re
+          root = pathlib.Path(".")
+          bad = []
+          for p in sorted(root.rglob("*")):
+              if ".git" in p.parts or p.parts[:2] == (".github", "workflows"):
+                  continue
+              if p.is_file():
+                  txt = p.read_text(errors="ignore")
+                  if re.search(r"/data\d+/|/Users/[^/]+/|sk-[A-Za-z0-9]{10,}|中转站", txt):
+                      bad.append(str(p))
+          assert not bad, f"Hygiene check failed in: {bad}"
+          print("Hygiene check passed.")
+          PY
+
+      - name: Test install, --check, CLI help, and --uninstall in isolated HOME
+        run: |
+          TMP_HOME="$(mktemp -d)"
+          trap 'rm -rf "$TMP_HOME"' EXIT
+          mkdir -p "$TMP_HOME/.local/bin"
+          printf '#!/usr/bin/env bash\necho "codex-cli 0.0.0-ci"\n' > "$TMP_HOME/.local/bin/codex"
+          chmod +x "$TMP_HOME/.local/bin/codex"
+
+          export HOME="$TMP_HOME"
+          export PATH="$TMP_HOME/.local/bin:$PATH"
+
+          ./install.sh
+          ./install.sh --check
+          "$TMP_HOME/.local/bin/codex-worker" -h >/dev/null
+          ./install.sh --uninstall

@@ -1,0 +1,27 @@
+# Codex CLI 自定义 API 配置模板（若使用官方 GPT 订阅可直接运行 `codex login`；自定义端点可复制为 ~/.codex/config.toml）
+# 注意：绝不要把包含真实 API Key 的 ~/.codex/config.toml 提交到 Git 仓库！
+
+model_provider = "OpenAI"
+model = "gpt-6.2-sol"
+review_model = "gpt-6.1-sol"
+web_search = "live"
+model_reasoning_effort = "high"
+
+[sandbox_workspace_write]
+# codex-worker 运行时会在命令行强制覆盖为 network_access=false（断网执行代码任务）
+network_access = false
+
+[model_providers.OpenAI]
+name = "OpenAI"
+base_url = "https://api.example.com/v1"
+model_catalog_url = "https://api.example.com/v1/models"
+wire_api = "responses"
+requires_openai_auth = false
+experimental_bearer_token = "YOUR_OPENAI_API_KEY"
+# 若你的端点不需要此 Header，可删除下面这一行
+http_headers = { "x-openai-actor-authorization" = "local-image-extension" }
+
+[features]
+api_key_model_discovery = true
+image_generation = true
+goals = true
