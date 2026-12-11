@@ -4,20 +4,24 @@ set -euo pipefail
 # 用法:
 #   codex-worker [-p code|hard] [-m model] [-e effort] [-w] <workdir> "<task>"
 #   codex-worker --plan [-m model] [-e effort] <workdir> "<raw prompt & context>"
-#   codex-worker --resume <session_id> [-p code|hard] [-m model] [-e effort] "<followup>"
+#   codex-worker --check [-m model] [-e effort] <workdir> "<plan & context>"
 #   codex-worker --review [-p review|review-deep] [-m model] [-e effort] [--uncommitted | --base <branch> | --commit <sha>] <workdir> ["<extra focus>"]
+#   codex-worker --ask [-p ask|hard] [-m model] [-e effort] <workdir> "<question>"
+#   codex-worker --resume <session_id> [--round2] [-p code|hard|review|review-deep] [-m model] [-e effort] "<followup>"
 #
 # 内置档位:
 #   code        (exec默认)   gpt-6.2-sol   / high — 日常主力编码（性价比最优）
 #   hard                     gpt-6.2-astra / high — 硬核算法、大重构或 sol 受阻升级
-#   plan        (plan默认)   gpt-6.2-astra / high — 只读独立出方案（-s read-only）
-#   review      (review默认) gpt-6.2-sol   / high — 常规强制审查门禁
+#   plan        (plan默认)   gpt-6.2-astra / high — 只读独立出方案（不喂主控草稿）
+#   check       (check默认)  gpt-6.2-astra / high — 只读核查主控方案事实与风险
+#   review      (review默认) gpt-6.2-sol   / high — 常规代码审查（顾问角色）
 #   review-deep              gpt-6.2-astra / high — 高危核心文件跨模型深审
+#   ask         (ask默认)    gpt-6.2-sol   / high — 轻量只读咨询（疑难可加 -p hard）
 
 USER_ROOT="${CODEX_WORKER_HOME:-$HOME}"
 
 usage() {
-  sed -n '4,15p' "$0"
+  sed -n '4,19p' "$0"
 }
 
 resolve_codex_bin() {
@@ -96,6 +100,7 @@ PROFILE_SET=0
 MODEL_SET=0
 EFFORT_SET=0
 USE_WORKTREE=0
+ROUND2=0
 SESSION_ID=""
 REVIEW_FLAG="--uncommitted"
 REVIEW_REF=""
@@ -104,8 +109,11 @@ POSITIONAL=()
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --plan)        MODE="plan"; shift ;;
-    --resume)      MODE="resume"; [[ $# -ge 2 ]] || { echo "Missing session_id for --resume" >&2; exit 2; }; SESSION_ID="$2"; shift 2 ;;
+    --check)       MODE="check"; shift ;;
     --review)      MODE="review"; shift ;;
+    --ask)         MODE="ask"; shift ;;
+    --resume)      MODE="resume"; [[ $# -ge 2 ]] || { echo "Missing session_id for --resume" >&2; exit 2; }; SESSION_ID="$2"; shift 2 ;;
+    --round2)      ROUND2=1; shift ;;
     --uncommitted) REVIEW_FLAG="--uncommitted"; REVIEW_REF=""; shift ;;
     --base)        REVIEW_FLAG="--base"; [[ $# -ge 2 ]] || { echo "Missing branch for --base" >&2; exit 2; }; REVIEW_REF="$2"; shift 2 ;;
     --commit)      REVIEW_FLAG="--commit"; [[ $# -ge 2 ]] || { echo "Missing sha for --commit" >&2; exit 2; }; REVIEW_REF="$2"; shift 2 ;;
@@ -125,7 +133,9 @@ if [[ "$MODE" != "resume" && -z "$PROFILE" ]]; then
   case "$MODE" in
     exec)   PROFILE="code" ;;
     plan)   PROFILE="plan" ;;
+    check)  PROFILE="check" ;;
     review) PROFILE="review" ;;
+    ask)    PROFILE="ask" ;;
   esac
 fi
 
@@ -134,8 +144,10 @@ if [[ -n "$PROFILE" ]]; then
     code)        [[ "$MODEL_SET" -eq 0 ]] && MODEL="gpt-6.2-sol";   [[ "$EFFORT_SET" -eq 0 ]] && EFFORT="high" ;;
     hard)        [[ "$MODEL_SET" -eq 0 ]] && MODEL="gpt-6.2-astra"; [[ "$EFFORT_SET" -eq 0 ]] && EFFORT="high" ;;
     plan)        [[ "$MODEL_SET" -eq 0 ]] && MODEL="gpt-6.2-astra"; [[ "$EFFORT_SET" -eq 0 ]] && EFFORT="high" ;;
+    check)       [[ "$MODEL_SET" -eq 0 ]] && MODEL="gpt-6.2-astra"; [[ "$EFFORT_SET" -eq 0 ]] && EFFORT="high" ;;
     review)      [[ "$MODEL_SET" -eq 0 ]] && MODEL="gpt-6.2-sol";   [[ "$EFFORT_SET" -eq 0 ]] && EFFORT="high" ;;
     review-deep) [[ "$MODEL_SET" -eq 0 ]] && MODEL="gpt-6.2-astra"; [[ "$EFFORT_SET" -eq 0 ]] && EFFORT="high" ;;
+    ask)         [[ "$MODEL_SET" -eq 0 ]] && MODEL="gpt-6.2-sol";   [[ "$EFFORT_SET" -eq 0 ]] && EFFORT="high" ;;
     *) echo "Unknown profile: $PROFILE" >&2; exit 2 ;;
   esac
 fi
@@ -162,20 +174,72 @@ if [[ "$MODE" != "resume" || "$PROFILE_SET" -eq 1 || "$EFFORT_SET" -eq 1 ]]; the
 fi
 
 IFS= read -r -d '' PLAN_RUBRIC <<'EOF' || true
-[READ-ONLY PLANNING MODE]
-You are running in read-only planning mode. Read primary files directly to ground every claim. Do NOT create, modify, or delete any files.
-Deliver:
-1. Recommended architecture/approach and why (concise, concrete).
-2. Key trade-offs, failure modes, and files/interfaces impacted.
-3. Explicit `[推测]` tags in front of any unverified assumption or uninspected detail.
+[只读独立出方案模式]
+这一轮你只出方案，严禁新建、修改或删除任何文件。
+只照下面的任务和背景独立思考，拿不准的直说，不编造。用简洁中文按下面格式输出（没有内容写“无”）：
+结论：三五句讲清推荐做法
+建议：逐条编号，每条写做什么、依据（标明“查过”并附文件:行号，或标明“推测”）、代价
+风险：……
+要拍板的：问题、可选做法、推荐哪个
+没查到的：……
+EOF
+
+IFS= read -r -d '' CHECK_RUBRIC <<'EOF' || true
+[只读方案核查模式]
+你是顾问，负责逐条核对下面方案里的事实和潜在风险，严禁修改任何文件；采纳哪些由主控结合目标决定。
+核查方案中提到的文件路径、函数/接口、配置、数据状态是否与项目实际一致，并检查是否漏掉同类位置或更简单稳妥的做法。拿不准的写进“没法核实的”。用简洁中文按下面格式输出（没有内容写“无”）：
+事实出入：逐条写“方案原话 → 实际情况（文件:行号）”
+高风险：会算错实验指标/梯度、时空数据泄露、丢数据/Checkpoint、越权/泄漏密钥或破坏发布，写清怎么发生
+中风险：明确的行为缺陷、漏改同类位置、或明显更稳妥的做法
+低风险（供参考）：其余边角和优化建议
+换我会怎么做：有明显更好的路子写三五句，没有写“无”
+没法核实的：……
 EOF
 
 IFS= read -r -d '' REVIEW_RUBRIC <<'EOF' || true
-Review strictly with TWO severity tiers:
-1. [BLOCKER] — Must block merge/run. ONLY for issues with BOTH a concrete trigger path AND serious impact: wrong math/metrics/gradients, temporal or spatial data leakage, silent NaN/shape bug, data/checkpoint loss, security/key/permission leak, broken CI/build, or stale paper/config sync producing wrong numbers. For every BLOCKER, give: file:line, trigger path, impact, and minimal fix.
-2. [SUGGESTION] — Non-blocking notes only (style, micro-optimizations, hypothetical multi-condition edge cases). Never inflate suggestions into blockers.
-End with a single line: VERDICT: PASS (if 0 blockers) or VERDICT: BLOCK (N blockers).
+[只读代码审查模式]
+你是代码审查顾问，只负责按 [高/中/低] 列出这次改动的潜在问题，没有合并或放行否决权，严禁修改任何文件。
+提出疑点前先核对调用方、已有设计与上下文；同一个根本原因引出的问题合并成一条，写清怎么发生（说不出怎么发生的不报），不报代码风格。
+重要豁免：对于科研/实验代码，不要以缺少单元测试、参数校验或类型标注为由报问题。
+用简洁中文按下面格式输出（没有问题写“没有发现问题”）：
+编号. [高/中/低] 文件:行号 问题描述
+   怎么发生：……
+   后果和同类位置：……
 EOF
+
+IFS= read -r -d '' ASK_RUBRIC <<'EOF' || true
+[只读轻量咨询模式]
+直接回答下面的问题，严禁新建、修改或删除任何文件。
+用简洁易懂的中文回答；涉及代码或日志事实时标明“查过”（附文件:行号）还是“推测”，拿不准的直说，不编造。
+EOF
+
+IFS= read -r -d '' ROUND2_RUBRIC <<'EOF' || true
+[第二轮轻量复核]
+对方已看过上一轮清单并做了处理。写明不改和理由的条目的已经结案，不要再提、不要争。
+这一轮只做轻量复核：说明已修的是否修对修全、修法或新增改动有没有带来新的 [高/中] 风险；不翻上一轮没报的旧代码，不报低风险。格式同上。
+EOF
+
+RO_DRIFT=0
+PRE_GIT_STATUS=""
+POST_GIT_STATUS=""
+IS_GIT_REPO=0
+WORKDIR=""
+
+check_git_repo() {
+  if git -C "$1" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    IS_GIT_REPO=1
+    PRE_GIT_STATUS="$(git -C "$1" status --porcelain 2>/dev/null || true)"
+  fi
+}
+
+check_ro_drift() {
+  if [[ "$IS_GIT_REPO" -eq 1 ]]; then
+    POST_GIT_STATUS="$(git -C "$1" status --porcelain 2>/dev/null || true)"
+    if [[ "$PRE_GIT_STATUS" != "$POST_GIT_STATUS" ]]; then
+      RO_DRIFT=1
+    fi
+  fi
+}
 
 EXIT_CODE=0
 case "$MODE" in
@@ -201,31 +265,44 @@ case "$MODE" in
     WORKDIR="${POSITIONAL[0]}"
     PROMPT="${POSITIONAL[1]}"
     [[ -d "$WORKDIR" ]] || { echo "ERROR: workdir not found: $WORKDIR" >&2; exit 2; }
+    check_git_repo "$WORKDIR"
     EXTRA=()
-    git -C "$WORKDIR" rev-parse --is-inside-work-tree >/dev/null 2>&1 || EXTRA+=(--skip-git-repo-check)
-    FINAL_PLAN_PROMPT="${PLAN_RUBRIC}"$'\n\nTask:\n'"${PROMPT}"
+    [[ "$IS_GIT_REPO" -eq 1 ]] || EXTRA+=(--skip-git-repo-check)
+    FINAL_PROMPT="${PLAN_RUBRIC}"$'\n\n任务与背景：\n'"${PROMPT}"
 
     "$CODEX_BIN" exec \
       -C "$WORKDIR" \
       -s read-only \
       ${COMMON_ARGS[@]+"${COMMON_ARGS[@]}"} \
       ${EXTRA[@]+"${EXTRA[@]}"} \
-      "$FINAL_PLAN_PROMPT" >"$EVENTS_FILE" || EXIT_CODE=$?
+      "$FINAL_PROMPT" >"$EVENTS_FILE" || EXIT_CODE=$?
+    check_ro_drift "$WORKDIR"
     ;;
 
-  resume)
-    [[ ${#POSITIONAL[@]} -ge 1 ]] || { echo "ERROR: --resume requires <followup prompt>" >&2; usage >&2; exit 2; }
-    PROMPT="${POSITIONAL[0]}"
-    "$CODEX_BIN" exec resume \
+  check)
+    [[ ${#POSITIONAL[@]} -ge 2 ]] || { echo "ERROR: --check requires <workdir> and <plan>" >&2; usage >&2; exit 2; }
+    WORKDIR="${POSITIONAL[0]}"
+    PROMPT="${POSITIONAL[1]}"
+    [[ -d "$WORKDIR" ]] || { echo "ERROR: workdir not found: $WORKDIR" >&2; exit 2; }
+    check_git_repo "$WORKDIR"
+    EXTRA=()
+    [[ "$IS_GIT_REPO" -eq 1 ]] || EXTRA+=(--skip-git-repo-check)
+    FINAL_PROMPT="${CHECK_RUBRIC}"$'\n\n待核查方案：\n'"${PROMPT}"
+
+    "$CODEX_BIN" exec \
+      -C "$WORKDIR" \
+      -s read-only \
       ${COMMON_ARGS[@]+"${COMMON_ARGS[@]}"} \
-      --skip-git-repo-check \
-      "$SESSION_ID" "$PROMPT" >"$EVENTS_FILE" || EXIT_CODE=$?
+      ${EXTRA[@]+"${EXTRA[@]}"} \
+      "$FINAL_PROMPT" >"$EVENTS_FILE" || EXIT_CODE=$?
+    check_ro_drift "$WORKDIR"
     ;;
 
   review)
     [[ ${#POSITIONAL[@]} -ge 1 ]] || { echo "ERROR: --review requires <workdir>" >&2; usage >&2; exit 2; }
     WORKDIR="${POSITIONAL[0]}"
     [[ -d "$WORKDIR" ]] || { echo "ERROR: workdir not found: $WORKDIR" >&2; exit 2; }
+    check_git_repo "$WORKDIR"
     EXTRA_FOCUS="${POSITIONAL[1]:-}"
     case "$REVIEW_FLAG" in
       --uncommitted)
@@ -238,21 +315,53 @@ case "$MODE" in
         REVIEW_SCOPE="Inspect commit '${REVIEW_REF}' (run git show '${REVIEW_REF}') and read surrounding code as needed. Do NOT modify any files."
         ;;
     esac
-    FINAL_REVIEW_PROMPT="${REVIEW_RUBRIC}"$'\n\nScope:\n'"${REVIEW_SCOPE}"
-    [[ -n "$EXTRA_FOCUS" ]] && FINAL_REVIEW_PROMPT="${FINAL_REVIEW_PROMPT}"$'\n\nExtra focus:\n'"${EXTRA_FOCUS}"
+    FINAL_PROMPT="${REVIEW_RUBRIC}"$'\n\n审查范围：\n'"${REVIEW_SCOPE}"
+    [[ -n "$EXTRA_FOCUS" ]] && FINAL_PROMPT="${FINAL_PROMPT}"$'\n\n重点关注：\n'"${EXTRA_FOCUS}"
     EXTRA=()
-    git -C "$WORKDIR" rev-parse --is-inside-work-tree >/dev/null 2>&1 || EXTRA+=(--skip-git-repo-check)
+    [[ "$IS_GIT_REPO" -eq 1 ]] || EXTRA+=(--skip-git-repo-check)
 
     "$CODEX_BIN" exec \
       -C "$WORKDIR" \
       -s read-only \
       ${COMMON_ARGS[@]+"${COMMON_ARGS[@]}"} \
       ${EXTRA[@]+"${EXTRA[@]}"} \
-      "$FINAL_REVIEW_PROMPT" >"$EVENTS_FILE" || EXIT_CODE=$?
+      "$FINAL_PROMPT" >"$EVENTS_FILE" || EXIT_CODE=$?
+    check_ro_drift "$WORKDIR"
+    ;;
+
+  ask)
+    [[ ${#POSITIONAL[@]} -ge 2 ]] || { echo "ERROR: --ask requires <workdir> and <question>" >&2; usage >&2; exit 2; }
+    WORKDIR="${POSITIONAL[0]}"
+    PROMPT="${POSITIONAL[1]}"
+    [[ -d "$WORKDIR" ]] || { echo "ERROR: workdir not found: $WORKDIR" >&2; exit 2; }
+    check_git_repo "$WORKDIR"
+    EXTRA=()
+    [[ "$IS_GIT_REPO" -eq 1 ]] || EXTRA+=(--skip-git-repo-check)
+    FINAL_PROMPT="${ASK_RUBRIC}"$'\n\n问题：\n'"${PROMPT}"
+
+    "$CODEX_BIN" exec \
+      -C "$WORKDIR" \
+      -s read-only \
+      ${COMMON_ARGS[@]+"${COMMON_ARGS[@]}"} \
+      ${EXTRA[@]+"${EXTRA[@]}"} \
+      "$FINAL_PROMPT" >"$EVENTS_FILE" || EXIT_CODE=$?
+    check_ro_drift "$WORKDIR"
+    ;;
+
+  resume)
+    [[ ${#POSITIONAL[@]} -ge 1 ]] || { echo "ERROR: --resume requires <followup prompt>" >&2; usage >&2; exit 2; }
+    PROMPT="${POSITIONAL[0]}"
+    if [[ "$ROUND2" -eq 1 ]]; then
+      PROMPT="${ROUND2_RUBRIC}"$'\n\n处理说明与本轮要求：\n'"${PROMPT}"
+    fi
+    "$CODEX_BIN" exec resume \
+      ${COMMON_ARGS[@]+"${COMMON_ARGS[@]}"} \
+      --skip-git-repo-check \
+      "$SESSION_ID" "$PROMPT" >"$EVENTS_FILE" || EXIT_CODE=$?
     ;;
 esac
 
-python3 - "$EVENTS_FILE" "$LAST_MSG_FILE" "$EXIT_CODE" "$MODE" "${MODEL:-inherited}" "${EFFORT:-inherited}" <<'PY'
+python3 - "$EVENTS_FILE" "$LAST_MSG_FILE" "$EXIT_CODE" "$MODE" "${MODEL:-inherited}" "${EFFORT:-inherited}" "$RO_DRIFT" <<'PY'
 import json, sys, pathlib
 
 events_path = pathlib.Path(sys.argv[1])
@@ -261,6 +370,7 @@ code = int(sys.argv[3])
 mode = sys.argv[4]
 model = sys.argv[5]
 effort = sys.argv[6]
+ro_drift = int(sys.argv[7])
 
 sid, usage = "unknown", {}
 for line in events_path.read_text(errors="ignore").splitlines():
@@ -281,6 +391,8 @@ print(f"MODEL:      {model} ({effort})")
 print(f"EXIT_CODE:  {code}")
 print(f"SESSION_ID: {sid}")
 print(f"LOG_JSONL:  {events_path}")
+if ro_drift:
+    print("[WARN] READ-ONLY DRIFT DETECTED: git status changed during read-only run!")
 if usage:
     print(f"USAGE:      {usage}")
 print("--- LAST MESSAGE ---")

@@ -1,8 +1,11 @@
 # Project Context (<项目名>)
 
+## Project Type
+- `research` (lightweight, clean, no excessive checks or unit tests) | `oss` (follow repo CI & test conventions): `<research 或 oss>`
+
 ## Environment & Verification Commands
 - Conda / Python env: `<e.g. ~/miniconda3/envs/urban/bin/python>`
-- Fast sanity check (CPU / dummy batch / pytest): `<command>`
+- Minimal sanity check (1-batch / script run / pytest): `<command>`
 - Full experiment / training entry: `<command>`
 - Paper build (if any): `<e.g. cd paper && latexmk -pdf main.tex>`
 
